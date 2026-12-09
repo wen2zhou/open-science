@@ -300,3 +300,13 @@ export const formatUploadedFilesManifest = (
         current: readonly UploadedFileManifestEntry[]
       }>
 ): string => `Attached files (in upload order)\n${JSON.stringify(files)}`
+
+export type ReferencedFileManifestEntry = Readonly<{
+  name: string
+  kind: 'artifact' | 'upload'
+  notebookPath?: string
+}>
+
+export const formatReferencedFilesManifest = (
+  files: readonly ReferencedFileManifestEntry[]
+): string => `Referenced files (in mention order)\n${JSON.stringify(files)}`

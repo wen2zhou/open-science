@@ -864,22 +864,47 @@ class AcpPromptContentOwner {
       }
     }
 
+    const versionReference =
+      reference.source === 'upload' &&
+      resolvedReference.sourceFileId &&
+      resolvedReference.sourceSessionId &&
+      resolvedReference.versionId
+        ? createUploadVersionReference(resolvedReference.versionId, {
+            projectId: input.projectId,
+            sessionId: resolvedReference.sourceSessionId,
+            fileId: resolvedReference.sourceFileId
+          })
+        : undefined
+    const exactReference: FileReference =
+      reference.source !== 'linked-folder' &&
+      resolvedReference.sourceFileId &&
+      resolvedReference.versionId
+        ? {
+            ...reference,
+            ...(versionReference ? { path: versionReference } : {}),
+            sourceFileId: resolvedReference.sourceFileId,
+            name: resolvedReference.name,
+            versionId: resolvedReference.versionId,
+            ...(resolvedReference.checksum ? { checksum: resolvedReference.checksum } : {})
+          }
+        : reference
+    // Managed text documents are delivered by reference (Notebook path + manifest), never as
+    // parsed text, for frameworks that opt in. Images stay native; unmanaged references keep text.
+    if (
+      input.uploadReferencesOnly &&
+      resolvedReference.sourceFileId &&
+      resolvedReference.versionId &&
+      !imageAttachmentMimeType(name, mimeType)
+    ) {
+      await resolvedReference.trustedLease?.close()
+      return { blocks: [], reference: exactReference }
+    }
+
     let prepared: { blocks: ContentBlock[]; reference: FileReference }
     try {
       const snapshot = resolvedReference.trustedLease
         ? await snapshots.create(resolvedReference.name, resolvedReference.trustedLease)
         : undefined
-      const versionReference =
-        reference.source === 'upload' &&
-        resolvedReference.sourceFileId &&
-        resolvedReference.sourceSessionId &&
-        resolvedReference.versionId
-          ? createUploadVersionReference(resolvedReference.versionId, {
-              projectId: input.projectId,
-              sessionId: resolvedReference.sourceSessionId,
-              fileId: resolvedReference.sourceFileId
-            })
-          : undefined
       const promptReference = snapshot
         ? {
             ...resolvedReference,
@@ -891,19 +916,6 @@ class AcpPromptContentOwner {
             ...resolvedReference,
             ...(versionReference ? { skillImportUri: versionReference } : {})
           }
-      const exactReference: FileReference =
-        reference.source !== 'linked-folder' &&
-        resolvedReference.sourceFileId &&
-        resolvedReference.versionId
-          ? {
-              ...reference,
-              ...(versionReference ? { path: versionReference } : {}),
-              sourceFileId: resolvedReference.sourceFileId,
-              name: resolvedReference.name,
-              versionId: resolvedReference.versionId,
-              ...(resolvedReference.checksum ? { checksum: resolvedReference.checksum } : {})
-            }
-          : reference
       prepared = {
         blocks: await this.buildFileContentBlocks(
           input,

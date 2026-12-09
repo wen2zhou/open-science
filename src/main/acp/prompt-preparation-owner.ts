@@ -21,6 +21,7 @@ import { resolveFileTextBudget } from '../../shared/history-preamble'
 import type { NotebookPromptInput } from '../../shared/notebook'
 import { hasCurrentPageIntent, hasFullDocumentIntent } from '../../shared/pdf-preparation-scope'
 import {
+  formatReferencedFilesManifest,
   formatUploadedFilesManifest,
   getUploadedAttachmentName,
   imageAttachmentMimeType,
@@ -237,6 +238,49 @@ const appendUploadReferenceManifest = (
     return [{ ...first, text: first.text ? `${first.text}\n\n${manifest}` : manifest }, ...rest]
   }
   return [...prompt, { type: 'text', text: manifest }]
+}
+
+const appendReferencedFileManifest = (
+  content: string | ContentBlock[],
+  references: readonly FileReference[],
+  inputs: readonly NotebookPromptInput[] = []
+): string | ContentBlock[] => {
+  const managed = references.filter(
+    (
+      reference
+    ): reference is ArtifactReference & {
+      source: 'artifact' | 'upload'
+      sourceFileId: string
+      versionId: string
+    } =>
+      (reference.source === 'artifact' || reference.source === 'upload') &&
+      Boolean(reference.sourceFileId) &&
+      Boolean(reference.versionId) &&
+      !imageAttachmentMimeType(reference.name, reference.mimeType)
+  )
+  if (!managed.length) return content
+  const paths = new Map(
+    inputs
+      .filter(
+        (input) => input.sourceKind === 'artifact-version' || input.sourceKind === 'upload-version'
+      )
+      .map((input) => [input.inputFileVersionId, input.notebookPath])
+  )
+  const entries = managed.map((reference) => {
+    const notebookPath = reference.versionId ? paths.get(reference.versionId) : undefined
+    return {
+      name: reference.name,
+      kind: reference.source,
+      ...(notebookPath ? { notebookPath } : {})
+    }
+  })
+  const manifest = formatReferencedFilesManifest(entries)
+  if (typeof content === 'string') return content ? `${content}\n\n${manifest}` : manifest
+  const [first, ...rest] = content
+  if (first?.type === 'text') {
+    return [{ ...first, text: first.text ? `${first.text}\n\n${manifest}` : manifest }, ...rest]
+  }
+  return [...content, { type: 'text', text: manifest }]
 }
 
 const isPdfUpload = (upload: UploadedAttachment): boolean =>
@@ -720,15 +764,18 @@ class AcpPromptPreparationOwner {
           notebookInputs = [...notebookInputs, ...(currentInputs ?? [])]
           if (await cancelled()) return cancelPrepared()
         }
+        const referenceVersions = (prepared.turnInputs?.references ?? []).flatMap((reference) =>
+          reference.source === 'linked-folder' ? [] : [reference.versionId]
+        )
         const visibleVersions = new Set([
           ...(prepared.turnInputs?.uploads ?? []).map((upload) => upload.versionId),
-          ...(prepared.turnInputs?.references ?? []).flatMap((reference) =>
-            reference.source === 'linked-folder' ? [] : [reference.versionId]
-          )
+          ...referenceVersions
         ])
+        const referenceInputVersionIds = new Set(referenceOnlyUploads ? referenceVersions : [])
         const otherInputs = notebookInputs.filter(
           (item) =>
             visibleVersions.has(item.inputFileVersionId) &&
+            !referenceInputVersionIds.has(item.inputFileVersionId) &&
             (item.sourceKind !== 'upload-version' ||
               !prepared.uploadReferences?.some(
                 (upload) => upload.versionId === item.inputFileVersionId
@@ -773,6 +820,12 @@ class AcpPromptPreparationOwner {
           prepared.uploadReferences,
           notebookInputs,
           historyUploads.length
+        )
+      if (referenceOnlyUploads && prepared.turnInputs?.references.length)
+        providerContent = appendReferencedFileManifest(
+          providerContent,
+          prepared.turnInputs.references,
+          notebookInputs
         )
 
       contextTurn = this.options.contextUsage.beginTurn(input.request.sessionId)
@@ -851,7 +904,12 @@ class AcpPromptPreparationOwner {
   }
 }
 
-export { AcpPromptPreparationOwner, appendNotebookInputPrompt, appendUploadReferenceManifest }
+export {
+  AcpPromptPreparationOwner,
+  appendNotebookInputPrompt,
+  appendReferencedFileManifest,
+  appendUploadReferenceManifest
+}
 export type {
   AcpPromptPreparationInput,
   AcpPromptPreparationOwnerOptions,

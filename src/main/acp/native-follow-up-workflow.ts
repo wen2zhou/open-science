@@ -53,6 +53,7 @@ import {
 } from './native-follow-up'
 import {
   appendNotebookInputPrompt,
+  appendReferencedFileManifest,
   appendUploadReferenceManifest
 } from './prompt-preparation-owner'
 import type { VisionEvidenceSource } from './vision-evidence-repository'
@@ -534,18 +535,29 @@ class AcpNativeFollowUpWorkflow {
         )
         if (!prepared) return refusePrepared('no-live-turn')
         preparedTurnInputs = prepared.value
-        const otherInputs = uploadReferences
-          ? prepared.value.inputs.filter(
-              (item) =>
-                item.sourceKind !== 'upload-version' ||
-                !uploadReferences!.some((upload) => upload.versionId === item.inputFileVersionId)
-            )
-          : prepared.value.inputs
+        const referenceFramework = usesUploadReferences(frameworkId)
+        const referenceVersions = new Set(
+          inputs.references.flatMap((reference) =>
+            reference.source === 'linked-folder' ? [] : [reference.versionId]
+          )
+        )
+        const otherInputs = prepared.value.inputs.filter(
+          (item) =>
+            !(referenceFramework && referenceVersions.has(item.inputFileVersionId)) &&
+            (item.sourceKind !== 'upload-version' ||
+              !uploadReferences?.some((upload) => upload.versionId === item.inputFileVersionId))
+        )
         let preparedPrompt = appendNotebookInputPrompt([...prompt], otherInputs)
         if (uploadReferences)
           preparedPrompt = appendUploadReferenceManifest(
             preparedPrompt,
             uploadReferences,
+            prepared.value.inputs
+          )
+        if (referenceFramework && inputs.references.length)
+          preparedPrompt = appendReferencedFileManifest(
+            preparedPrompt,
+            inputs.references,
             prepared.value.inputs
           )
         prompt =
