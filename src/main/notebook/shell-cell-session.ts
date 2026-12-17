@@ -22,7 +22,12 @@ import {
   NOTEBOOK_TEXT_LIMIT_BYTES,
   limitUtf8
 } from './content-limits'
-import type { NotebookShellProcessRequest, NotebookShellResult } from './shell-process-contract'
+import { diagnosticErrorFields } from '@aipoch/diagnostics/node'
+import type {
+  NotebookShellProcessRequest,
+  NotebookShellResult,
+  WindowsShellDiagnostic
+} from './shell-process-contract'
 
 export type WindowsShellProcessControl = {
   hasLiveProcess: () => boolean
@@ -59,6 +64,7 @@ type Cell = {
   stderr: string
   buffers: { stdout: string; stderr: string }
   ended: { stdout: boolean; stderr: boolean }
+  completedFromMarkers?: boolean
   exitCode?: number
   cwd?: string
   truncated: boolean
@@ -88,6 +94,7 @@ export class ShellCellSession {
   private lastPid?: number
   private lastProcessIdentity?: ChildProcessWithoutNullStreams
   private launchIdentity?: object
+  private launchExecutionReference?: string
   private windowsProcessControl?: WindowsShellProcessControl
   private cleanupInProgress = false
   private cleanupAttemptFailed = false
@@ -170,7 +177,8 @@ export class ShellCellSession {
     private readonly launch: Launch,
     private readonly validate: (request: NotebookShellProcessRequest) => Promise<void>,
     private readonly nativeControl = false,
-    private readonly configRoot?: string
+    private readonly configRoot?: string,
+    private readonly windowsDiagnostics = false
   ) {}
 
   execute(request: NotebookShellProcessRequest): Promise<NotebookShellResult> {
@@ -373,7 +381,8 @@ export class ShellCellSession {
     cell.buffers[stream] = ''
     cell.ended[stream] = true
     // Once termination starts, only the process owner's cleanup result can settle the cell.
-    if (cell.ended.stdout && cell.ended.stderr && !this.lifetime.signal.aborted)
+    if (cell.ended.stdout && cell.ended.stderr && !this.lifetime.signal.aborted) {
+      cell.completedFromMarkers = true
       cell.resolve({
         stdout: cell.stdout,
         stderr: cell.stderr,
@@ -381,23 +390,53 @@ export class ShellCellSession {
         cwd: cell.cwd,
         ...(cell.truncated ? { truncated: true } : {})
       })
+    }
   }
 
   private async run(request: NotebookShellProcessRequest): Promise<NotebookShellResult> {
-    if (!(await this.verifyCleanup()))
+    const observe = (
+      result: NotebookShellResult,
+      phase: WindowsShellDiagnostic['phase'],
+      errorCategory?: string
+    ): NotebookShellResult => {
+      if (!this.windowsDiagnostics) return result
       return {
-        stdout: '',
-        stderr:
-          'SHELL_CLEANUP_INCOMPLETE: Shell command did not start because previous shell cleanup is incomplete.',
-        exitCode: null,
-        kernelDispatched: false,
-        executionStarted: false,
-        ownedTreeReaped: false,
-        errorCode: 'shell-cleanup-incomplete',
-        stopFailure: this.processResult?.stopFailure,
-        recovery: { execution: 'not-started', retryAfter: 'cleanup-verified' }
+        ...result,
+        ...(result.ownedTreeReaped === false ? { ownedTreeReaped: false } : {}),
+        windowsShell: {
+          phase,
+          ...(errorCategory ? { errorCategory } : {}),
+          ...(this.launchExecutionReference &&
+          phase !== 'admission' &&
+          phase !== 'prepare' &&
+          (phase !== 'previous-cleanup' ||
+            this.launchExecutionReference !== request.executionReference)
+            ? { executionReference: this.launchExecutionReference }
+            : {}),
+          ...(phase === 'dispatched'
+            ? { commandResultObserved: this.cell?.completedFromMarkers === true }
+            : {}),
+          ...(phase === 'dispatched' && result.timedOut ? { timedOut: true } : {})
+        }
       }
-    if (this.closed || request.signal?.aborted) return cancelledResult()
+    }
+    if (!(await this.verifyCleanup()))
+      return observe(
+        {
+          stdout: '',
+          stderr:
+            'SHELL_CLEANUP_INCOMPLETE: Shell command did not start because previous shell cleanup is incomplete.',
+          exitCode: null,
+          kernelDispatched: false,
+          executionStarted: false,
+          ownedTreeReaped: false,
+          errorCode: 'shell-cleanup-incomplete',
+          stopFailure: this.processResult?.stopFailure,
+          recovery: { execution: 'not-started', retryAfter: 'cleanup-verified' }
+        },
+        'previous-cleanup'
+      )
+    if (this.closed || request.signal?.aborted) return observe(cancelledResult(), 'admission')
     const hostAdmission = request.executionAdmission
     if (this.executionPolicy && request.executionAdmission?.withExecutionDomain)
       request = {
@@ -411,16 +450,20 @@ export class ShellCellSession {
       await request.executionAdmission?.prepare('dispatch')
       request.executionAdmission?.assertCurrent('dispatch')
     } catch (error) {
-      if (request.signal?.aborted) return cancelledResult()
+      if (request.signal?.aborted) return observe(cancelledResult(), 'admission')
       if (!(error instanceof NotebookExecutionAdmissionError)) throw error
-      return {
-        stdout: '',
-        stderr: error.message,
-        exitCode: 1,
-        kernelDispatched: false,
-        executionStarted: false,
-        recovery: error.recovery
-      }
+      return observe(
+        {
+          stdout: '',
+          stderr: error.message,
+          exitCode: 1,
+          kernelDispatched: false,
+          executionStarted: false,
+          recovery: error.recovery
+        },
+        'admission',
+        diagnosticErrorFields(error).errorCategory
+      )
     }
     const context = JSON.stringify([
       request.cwd,
@@ -436,26 +479,31 @@ export class ShellCellSession {
     if (reset) {
       this.lifetime.abort()
       await this.completion
-      if (!(await this.verifyCleanup())) return this.processResult!
+      if (!(await this.verifyCleanup())) return observe(this.processResult!, 'previous-cleanup')
       request = { ...request, executionAdmission: hostAdmission }
     }
     request = { ...request, cwd: this.cwd ?? request.cwd }
     try {
       await this.validate(request)
     } catch (error) {
-      if (request.signal?.aborted) return cancelledResult()
-      return {
-        stdout: '',
-        stderr: error instanceof Error ? error.message : String(error),
-        exitCode: 1
-      }
+      if (request.signal?.aborted) return observe(cancelledResult(), 'admission')
+      return observe(
+        {
+          stdout: '',
+          stderr: error instanceof Error ? error.message : String(error),
+          exitCode: 1
+        },
+        'admission',
+        diagnosticErrorFields(error).errorCategory
+      )
     }
-    if (this.closed || request.signal?.aborted) return cancelledResult()
+    if (this.closed || request.signal?.aborted) return observe(cancelledResult(), 'admission')
     const powershell = request.runtimeBinding?.kind === 'powershell'
     let endExecution: (() => void | Promise<boolean | void>) | undefined
     let timer: ExecutionDeadline | undefined
     let connectionTimer: ReturnType<typeof setTimeout> | undefined
     let waitingForNetwork = false
+    let phase: WindowsShellDiagnostic['phase'] = this.child ? 'before-dispatch' : 'prepare'
     if (!this.child) this.lifetime = new AbortController()
     const abort = (): void => {
       this.lifetime.abort()
@@ -480,6 +528,7 @@ export class ShellCellSession {
         this.lastProcessIdentity = undefined
         this.lastPid = undefined
         this.launchIdentity = {}
+        this.launchExecutionReference = undefined
         this.launchContext = context
         const control = powershell ? await this.openControl() : undefined
         const ready = Promise.withResolvers<void>()
@@ -489,6 +538,7 @@ export class ShellCellSession {
             : undefined
         this.bootstrapReady = bootstrap
         this.bootstrapBuffer = ''
+        if (this.windowsDiagnostics) this.launchExecutionReference = request.executionReference
         const launched = await this.launch(
           request,
           this.startup(powershell, control?.name),
@@ -563,6 +613,7 @@ export class ShellCellSession {
             executionAdmission: hostAdmission!.withExecutionDomain!(policy, probe.executionScope)
           }
         }
+        phase = 'create'
         await ready.promise
         if (control && this.child) {
           connectionTimer = setTimeout(() => this.lifetime.abort(), 10_000)
@@ -570,7 +621,15 @@ export class ShellCellSession {
           clearTimeout(connectionTimer)
         }
       }
-      if (!this.child) return await result
+      if (!this.child) {
+        const completed = await result
+        return observe(
+          completed,
+          completed.windowsShell?.phase ?? phase,
+          completed.windowsShell?.errorCategory
+        )
+      }
+      phase = 'before-dispatch'
       endExecution = this.beginExecution?.(request, (waiting) => {
         waitingForNetwork = waiting
         timer?.setPaused(waiting)
@@ -589,6 +648,8 @@ export class ShellCellSession {
         request.signal?.throwIfAborted()
         request.executionAdmission?.assertCurrent('dispatch')
         input.write(frame)
+        // Transport handoff permits side effects. The output markers establish completion.
+        phase = 'dispatched'
         this.lastCell = createNotebookCellPreview(request.command)
       }
       const completed = await result
@@ -604,14 +665,17 @@ export class ShellCellSession {
         // Cancellation can arrive after both output markers, while an approval is settling.
         const stopped = await this.completion
         if (stopped?.errorCode && !completed.errorCode)
-          return {
-            ...stopped,
-            stdout: completed.stdout,
-            stderr: [completed.stderr, stopped.stderr].filter(Boolean).join('\n'),
-            cancelled: true,
-            exitCode: null
-          }
-        return { ...completed, cancelled: true, exitCode: null }
+          return observe(
+            {
+              ...stopped,
+              stdout: completed.stdout,
+              stderr: [completed.stderr, stopped.stderr].filter(Boolean).join('\n'),
+              cancelled: true,
+              exitCode: null
+            },
+            phase
+          )
+        return observe({ ...completed, cancelled: true, exitCode: null }, phase)
       }
       if (retryRequired && !completed.stderr.includes('NETWORK_APPROVAL_RETRY_REQUIRED'))
         completed.stderr += `\n${NOTEBOOK_NETWORK_APPROVAL_RETRY_MESSAGE}`
@@ -619,7 +683,13 @@ export class ShellCellSession {
       if (reset)
         completed.stderr =
           'Shell launch context changed; interpreter state was reset.\n' + completed.stderr
-      return { ...completed, cwdBefore: request.cwd }
+      const finalResult = { ...completed, cwdBefore: request.cwd }
+      return completed.exitCode === 0 &&
+        !completed.errorCode &&
+        !completed.cancelled &&
+        (!this.windowsDiagnostics || this.cell?.completedFromMarkers)
+        ? finalResult
+        : observe(finalResult, phase, completed.windowsShell?.errorCategory)
     } catch (error) {
       // A trusted refusal happens before stdin.write. Preserve the persistent namespace.
       if (error instanceof NotebookExecutionAdmissionError) {
@@ -627,15 +697,19 @@ export class ShellCellSession {
           this.processResult?.ownedTreeReaped === false ||
           this.processResult?.errorCode === 'shell-cleanup-incomplete'
         )
-          return this.processResult
-        return {
-          stdout: '',
-          stderr: error.message,
-          exitCode: 1,
-          kernelDispatched: false,
-          executionStarted: false,
-          recovery: error.recovery
-        }
+          return observe(this.processResult, phase, diagnosticErrorFields(error).errorCategory)
+        return observe(
+          {
+            stdout: '',
+            stderr: error.message,
+            exitCode: 1,
+            kernelDispatched: false,
+            executionStarted: false,
+            recovery: error.recovery
+          },
+          phase,
+          diagnosticErrorFields(error).errorCategory
+        )
       }
       this.lifetime.abort()
       await this.completion
@@ -644,13 +718,17 @@ export class ShellCellSession {
         this.processResult?.ownedTreeReaped === false ||
         this.processResult?.errorCode === 'shell-cleanup-incomplete'
       )
-        return this.processResult
-      return {
-        stdout: '',
-        stderr: error instanceof Error ? error.message : String(error),
-        exitCode: null,
-        ...(request.signal?.aborted ? { cancelled: true } : {})
-      }
+        return observe(this.processResult, phase, diagnosticErrorFields(error).errorCategory)
+      return observe(
+        {
+          stdout: '',
+          stderr: error instanceof Error ? error.message : String(error),
+          exitCode: null,
+          ...(request.signal?.aborted ? { cancelled: true } : {})
+        },
+        phase,
+        diagnosticErrorFields(error).errorCategory
+      )
     } finally {
       timer?.cancel()
       clearTimeout(connectionTimer)

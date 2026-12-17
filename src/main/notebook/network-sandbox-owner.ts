@@ -6,6 +6,7 @@ import {
 } from '../../shared/network-destination-grants'
 import {
   NotebookNetworkSandbox,
+  NotebookSandboxPendingCleanupError,
   type NotebookSandboxCommand,
   wslUncDistro
 } from '@aipoch/notebook-network-sandbox'
@@ -114,6 +115,12 @@ type NotebookNetworkDecisionRequest = Readonly<{
   canResume?: () => boolean
   signal: AbortSignal
 }>
+
+type CommandTemporaryCleanupStep =
+  | 'validate-before-directory'
+  | 'remove-command-directory'
+  | 'validate-before-receipt'
+  | 'remove-receipt'
 
 type PendingCommandCleanup = Readonly<{
   target: NotebookSandboxTarget
@@ -1185,6 +1192,7 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
       unsubscribeFullAccess = undefined
       cleanupReason ??= reason
       if (cleanupPromise) return cleanupPromise
+      const firstCleanup = cleanupOutcome === undefined
       // An executor retry may bring newer proof from the same process owner.
       if (
         cleanupOutcome === undefined ||
@@ -1226,8 +1234,19 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
                 () => undefined
               )
             : undefined
+        let commandTemporaryCleanupStep: CommandTemporaryCleanupStep | 'not-attempted' =
+          'not-attempted'
         const temporaryCleanup = backendComplete
-          ? await this.removeCommandTemporaryRoot(commandTempRoot, receipt, retained).then(
+          ? await this.removeCommandTemporaryRoot(
+              commandTempRoot,
+              receipt,
+              retained,
+              windowsProcessKind === 'shell'
+                ? (step) => {
+                    commandTemporaryCleanupStep = step
+                  }
+                : undefined
+            ).then(
               () => ({ status: 'fulfilled' as const }),
               (error) => ({ status: 'rejected' as const, reason: error })
             )
@@ -1275,6 +1294,8 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
             ? { temporaryCleanupPath: deletionError.path }
             : {})
         }
+        const termination =
+          windowsProcessKind === 'shell' && firstCleanup && cleanupOutcome?.windowsShellTermination
         this.log.info('sandbox cleanup completed', {
           executionReference: invocation.executionReference,
           phase: 'sandbox-cleanup',
@@ -1286,6 +1307,13 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
           reason: cleanupReason,
           ...facts,
           incompleteStageCount: Object.values(facts).filter((complete) => !complete).length,
+          ...(windowsProcessKind === 'shell' && temporaryCleanup.status === 'rejected'
+            ? { commandTemporaryCleanupStep }
+            : {}),
+          ...(termination &&
+          (cleanupReason === 'timeout' || termination.fallback || !cleanupComplete(result))
+            ? { windowsShellTermination: termination }
+            : {}),
           ...(backendComplete && temporaryCleanup.status === 'rejected'
             ? {
                 temporaryCleanupErrorCode: deletionError?.code ?? 'unknown'
@@ -1331,6 +1359,9 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
         : {}),
       ...(wrapped.requestProcessTreeTermination
         ? { requestProcessTreeTermination: wrapped.requestProcessTreeTermination }
+        : {}),
+      ...(wrapped.readWindowsTerminationEvidence
+        ? { readWindowsTerminationEvidence: wrapped.readWindowsTerminationEvidence }
         : {}),
       ...(wrapped.confirmProcessState ? { confirmProcessState: wrapped.confirmProcessState } : {}),
       ...(windowsProtectionRequired !== undefined
@@ -2263,7 +2294,7 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
           )
       )
     ) {
-      throw new Error('SHELL_CLEANUP_INCOMPLETE: Previous shell cleanup could not be reconciled.')
+      throw new NotebookSandboxPendingCleanupError()
     }
   }
 
@@ -2372,13 +2403,18 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
     receipt: string,
     retained:
       | (ConfirmedShellFileCleanup & { blocked?: boolean })
-      | undefined = this.retainedCommandRoots.get(root)
+      | undefined = this.retainedCommandRoots.get(root),
+    onFailure?: (step: CommandTemporaryCleanupStep) => void
   ): Promise<void> {
     for (let attempt = 0; ; attempt++) {
+      let step: CommandTemporaryCleanupStep = 'validate-before-directory'
       try {
         if (retained) await this.validateRetainedCommandRoot(root, receipt, retained)
+        step = 'remove-command-directory'
         await rm(root, { recursive: true, force: true })
+        step = 'validate-before-receipt'
         if (retained) await this.validateRetainedCommandRoot(root, receipt, retained)
+        step = 'remove-receipt'
         await rm(receipt, { force: true })
         this.retainedCommandRoots.delete(root)
         return
@@ -2394,8 +2430,10 @@ class NotebookNetworkSandboxOwner implements NotebookProcessSandbox {
           !['EBUSY', 'EMFILE', 'ENFILE', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(
             (error as NodeJS.ErrnoException)?.code ?? ''
           )
-        )
+        ) {
+          onFailure?.(step)
           throw error
+        }
         await delay(200 * (attempt + 1))
       }
     }

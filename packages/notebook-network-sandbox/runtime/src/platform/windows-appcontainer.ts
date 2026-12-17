@@ -133,12 +133,19 @@ type WindowsSupervisedLaunchRequest = Readonly<
     Pick<WindowsLaunchRequest, 'ownershipRoot'>
 >
 
+type WindowsTerminationEvidence = Readonly<{
+  launchMode: 'appcontainer' | 'supervised'
+  requestWrite?: 'written' | 'failed'
+  proof?: 'pending' | 'missing' | 'unreadable' | 'invalid' | 'verified'
+}>
+
 type ProcessTreeTerminationProof = Readonly<{
   path: string
   token: string
   confirm: () => Promise<boolean>
   confirmState: () => Promise<WindowsProcessState>
   request: () => Promise<boolean>
+  readTerminationEvidence: () => Omit<WindowsTerminationEvidence, 'launchMode'>
   requestPath: string
   release: () => Promise<void>
 }>
@@ -816,6 +823,8 @@ const createProcessTreeTerminationProof = (
   const path = join(proofRoot, `.open-science-process-tree-terminated-${token}.proof`)
   const requestPath = `${path}.request`
   let requestSent = false
+  let requestWrite: WindowsTerminationEvidence['requestWrite']
+  let observedProof: WindowsTerminationEvidence['proof']
   let terminalState: WindowsProcessState | undefined
   let requesting: Promise<boolean> | undefined
   let confirming: Promise<WindowsProcessState> | undefined
@@ -826,29 +835,34 @@ const createProcessTreeTerminationProof = (
       try {
         const parse = (contents: string): WindowsProcessState => {
           if (contents === token) return 'started-and-reaped'
+          observedProof = 'invalid'
           try {
             const value = JSON.parse(contents) as Record<string, unknown>
-            return value.version === 1 &&
-              value.token === token &&
-              (value.processState === 'never-started' ||
-                value.processState === 'started-and-reaped')
-              ? value.processState
-              : 'termination-unknown'
+            if (value.version !== 1 || value.token !== token) return 'termination-unknown'
+            if (
+              value.processState === 'never-started' ||
+              value.processState === 'started-and-reaped'
+            )
+              return value.processState
+            if (value.processState === 'termination-unknown') observedProof = 'pending'
           } catch {
-            return 'termination-unknown'
+            // An unreadable format never upgrades process state.
           }
+          return 'termination-unknown'
         }
         try {
           const state = parse(await readFile(path, 'utf8'))
           if (state !== 'termination-unknown') {
             terminalState = state
+            observedProof = 'verified'
             // Keep the terminal proof until the owning receipt or sandbox cleanup settles. A
             // restart may need this evidence if the owner dies after confirmation but before it
             // publishes cleanup completion.
             return state
           }
-        } catch {
-          // The proof may not exist yet. Missing evidence never upgrades process state.
+        } catch (error) {
+          observedProof =
+            (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'
         }
         return 'termination-unknown'
       } finally {
@@ -870,6 +884,7 @@ const createProcessTreeTerminationProof = (
           () => true,
           () => false
         )
+        requestWrite = requestSent ? 'written' : 'failed'
         if (!requestSent) return false
       }
       // Give the original owner a bounded window to terminate its Job and publish proof. The
@@ -902,6 +917,7 @@ const createProcessTreeTerminationProof = (
     token,
     confirmState,
     request,
+    readTerminationEvidence: () => ({ requestWrite, proof: observedProof }),
     confirm: async () => (await confirmState()) !== 'termination-unknown',
     requestPath,
     release
@@ -916,6 +932,7 @@ const windowsLaunch = (
   processTreeProof: ProcessTreeProofMetadata
   confirmProcessTreeTermination: () => Promise<boolean>
   requestProcessTreeTermination: () => Promise<boolean>
+  readWindowsTerminationEvidence: () => WindowsTerminationEvidence
   confirmProcessState: () => Promise<WindowsProcessState>
   releaseProcessTreeProof: () => Promise<void>
 } => {
@@ -1000,6 +1017,10 @@ const windowsLaunch = (
     processTreeProof: { path: proof.path, token: proof.token, requestPath: proof.requestPath },
     confirmProcessTreeTermination: proof.confirm,
     requestProcessTreeTermination: proof.request,
+    readWindowsTerminationEvidence: () => ({
+      launchMode: 'appcontainer',
+      ...proof.readTerminationEvidence()
+    }),
     confirmProcessState: proof.confirmState,
     releaseProcessTreeProof: proof.release
   }
@@ -1043,6 +1064,7 @@ const windowsSupervisedLaunch = (
   processTreeProof: ProcessTreeProofMetadata
   confirmProcessTreeTermination: () => Promise<boolean>
   requestProcessTreeTermination: () => Promise<boolean>
+  readWindowsTerminationEvidence: () => WindowsTerminationEvidence
   confirmProcessState: () => Promise<WindowsProcessState>
   releaseProcessTreeProof: () => Promise<void>
 } => {
@@ -1079,10 +1101,16 @@ const windowsSupervisedLaunch = (
     processTreeProof: { path: proof.path, token: proof.token, requestPath: proof.requestPath },
     confirmProcessTreeTermination: proof.confirm,
     requestProcessTreeTermination: proof.request,
+    readWindowsTerminationEvidence: () => ({
+      launchMode: 'supervised',
+      ...proof.readTerminationEvidence()
+    }),
     confirmProcessState: proof.confirmState,
     releaseProcessTreeProof: proof.release
   }
 }
+
+export type { WindowsTerminationEvidence }
 
 export {
   applyElectronAsNodeLaunchPolicy,

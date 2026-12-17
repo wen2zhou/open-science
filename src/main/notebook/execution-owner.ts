@@ -18,7 +18,7 @@ import {
   readTrustedNotebookBindingPermissionPrompts
 } from './runtime-binding-admission'
 
-import type { Logger } from '@aipoch/diagnostics/node'
+import { diagnosticErrorFields, type Logger } from '@aipoch/diagnostics/node'
 import {
   EnvironmentManifestPublicationError,
   EnvironmentStateTracker,
@@ -73,7 +73,7 @@ import {
   buildShellEnv,
   type NotebookShellProcess
 } from './shell-process'
-import type { NotebookShellResult } from './shell-process-contract'
+import type { NotebookShellResult, WindowsShellDiagnostic } from './shell-process-contract'
 import {
   captureShellRuntimeBinding,
   defaultShellRuntimeBinding,
@@ -1643,8 +1643,27 @@ class NotebookExecutionOwner {
     const runtimeBinding = captureShellRuntimeBinding(
       request.shellRuntime ?? this.shellRuntimeBinding
     )
-    this.assertShellAdmissionAvailable(session)
     const platform = this.options.platform ?? process.platform
+    const windowsShell = platform === 'win32' && runtimeBinding.kind === 'powershell'
+    const logBeforeDispatch = (
+      phase: WindowsShellDiagnostic['phase'],
+      error: unknown,
+      executionId?: string
+    ): void => {
+      if (!windowsShell) return
+      this.options.logger.info?.('shell execution completed', {
+        executionId,
+        runtime: 'powershell',
+        status: 'failed',
+        windowsShell: { phase, ...diagnosticErrorFields(error) }
+      })
+    }
+    try {
+      this.assertShellAdmissionAvailable(session)
+    } catch (error) {
+      logBeforeDispatch('admission', error)
+      throw error
+    }
     const runtimeRoot = session.runtimeRoot
     const handoffDir = join(session.notebookSessionRoot, 'handoff')
     const inputRoot = this.inputRoot(session)
@@ -1698,7 +1717,7 @@ class NotebookExecutionOwner {
       this.assertShellAdmissionAvailable(session)
     }
     let environment: NodeJS.ProcessEnv = {}
-    let preparationFailure: NotebookShellResult | undefined
+    let preparationFailure: ShellPreparationError | undefined
     try {
       environment = this.shellProcess.prepareEnvironment
         ? await this.shellProcess.prepareEnvironment({
@@ -1716,9 +1735,12 @@ class NotebookExecutionOwner {
             runtimeBinding
           )
     } catch (error) {
-      if (!(error instanceof ShellPreparationError)) throw error
+      if (!(error instanceof ShellPreparationError)) {
+        if (!signal?.aborted) logBeforeDispatch('prepare', error)
+        throw error
+      }
       // No command can use this empty environment: persist the preparation failure below.
-      preparationFailure = error.result
+      preparationFailure = error
     }
     frozenShellContext.environment = Object.fromEntries(
       Object.entries(environment).filter(
@@ -1865,8 +1887,14 @@ class NotebookExecutionOwner {
           if (lifecycleSignal.aborted) throw lifecycleSignal.reason
           // Freeze this request before admission. The lane validates it against the live cwd and
           // activates per-command network grants when it reaches the front of its execution queue.
-          if (!preparationFailure)
-            preparedShell = await this.shellProcess.prepare?.(shellProcessRequest)
+          if (!preparationFailure) {
+            try {
+              preparedShell = await this.shellProcess.prepare?.(shellProcessRequest)
+            } catch (error) {
+              if (!lifecycleSignal.aborted) logBeforeDispatch('prepare', error, runId)
+              throw error
+            }
+          }
           durableAdmission = await this.options.runTerminalization.admit({ session, queuedRun })
         } catch (error) {
           rejectAdmitted(error)
@@ -1889,7 +1917,8 @@ class NotebookExecutionOwner {
         }
         this.options.notifyAvailable(session, 'agent')
         if (preparationFailure) {
-          const result = preparationFailure
+          const result = preparationFailure.result
+          logBeforeDispatch('prepare', preparationFailure.cause ?? preparationFailure, runId)
           const terminalized = await this.options.runTerminalization.runAdmitted({
             session,
             queuedRun: durableAdmission.run,
@@ -1937,6 +1966,7 @@ class NotebookExecutionOwner {
               try {
                 await prepareNotebookExecution(request, 'dispatch')
               } catch (error) {
+                if (!lifecycleSignal.aborted) logBeforeDispatch('admission', error, runId)
                 if (!(error instanceof NotebookExecutionAdmissionError)) throw error
                 return { ...errorToExecutionResult(error, frozenShellContext.cwd), exitCode: 1 }
               }
@@ -2039,7 +2069,10 @@ class NotebookExecutionOwner {
                 stdoutByteCount: Buffer.byteLength(shellResult.stdout, 'utf8'),
                 stderrByteCount: Buffer.byteLength(shellResult.stderr, 'utf8'),
                 outputByteCount: Buffer.byteLength(shellResult.stdout + shellResult.stderr, 'utf8'),
-                truncated: shellResult.truncated === true
+                truncated: shellResult.truncated === true,
+                ...(windowsShell && (shellResult.windowsShell || blockedMutation)
+                  ? { windowsShell: shellResult.windowsShell ?? { phase: 'admission' } }
+                  : {})
               })
               const outputs: NotebookOutput[] = [
                 ...(shellResult.stdout

@@ -113,7 +113,15 @@ import {
 import { healthyNotebookMemoryPolicy } from './memory-policy.test-support'
 import { NotebookRuntimeService } from './runtime-service'
 import { NotebookKernelExecutor } from './kernel-executor'
-import { runShellCommand } from './shell-process'
+import {
+  NotebookShellProcessAdapter,
+  runShellCommand,
+  ShellPreparationError
+} from './shell-process'
+import * as windowsNotebookRuntime from './windows-notebook-runtime'
+import * as processTree from '../process-tree'
+import { windowsSupervisedLaunch } from '../../../packages/notebook-network-sandbox/runtime/src/platform/windows-appcontainer'
+import { exportDiagnosticFiles } from '../diagnostics/integration-test-helpers'
 import { LocalFsService, type GrantedLocalRootsStore } from '../local-fs/service'
 import type { GrantedLocalRoot } from '../../shared/local-fs'
 import { DEFAULT_R_ENV, envPrefix, legacyDefaultEnvPrefix, rScriptBin } from '@aipoch/environment'
@@ -246,6 +254,343 @@ afterEach(async () => {
 })
 
 describe('NotebookNetworkSandboxOwner', () => {
+  it.skipIf(process.platform === 'win32')(
+    'exports evidence from persistent Windows Shell dispatch, cleanup and recovery on a simulated host',
+    async () => {
+      const fixture = await mkdtemp(join(tmpdir(), 'shell-archive-fixture-'))
+      fixtureDirectories.push(fixture)
+      const configRoot = join(fixture, 'config')
+      const logDir = join(fixture, 'logs')
+      const logPath = join(logDir, 'main.log')
+      await mkdir(configRoot)
+      initLogger({ logDir, mirrorToConsole: false })
+      backend.isWindowsProtectionConfigured.mockResolvedValue(false)
+      const runtime = vi
+        .spyOn(windowsNotebookRuntime, 'resolveWindowsNotebookNodeRuntime')
+        .mockReturnValue({ root: fixture, node: process.execPath })
+      const terminate = vi
+        .spyOn(processTree, 'terminateProcessTree')
+        .mockImplementation(async (child) => {
+          if (child.exitCode === null && child.signalCode === null) {
+            const exited = once(child, 'exit')
+            child.kill()
+            await exited
+          }
+          return { reaped: true }
+        })
+
+      const owner = new NotebookNetworkSandboxOwner({
+        resourceRoot: fixture,
+        temporaryRoot: join(fixture, 'commands'),
+        getSettings: async () => DEFAULT_NOTEBOOK_NETWORK_SETTINGS,
+        persistAlwaysAllow: vi.fn(),
+        requestDecision: vi.fn(),
+        platform: 'win32'
+      })
+      const adapter = new NotebookShellProcessAdapter('win32', owner)
+      const service = new NotebookRuntimeService({
+        configRoot,
+        dataRoot: fixture,
+        memoryPolicy: healthyNotebookMemoryPolicy(),
+        projectId: 'project',
+        platform: 'win32',
+        shellProcess: adapter,
+        shellRuntimeBinding: { kind: 'powershell', version: '5.1' }
+      })
+
+      const dispatchPath = join(fixture, 'PRIVATE_DISPATCH_MARKER')
+      const workload = [
+        "const fs = require('node:fs')",
+        'const [dispatch, proof] = process.argv.slice(1)',
+        "require('node:readline').createInterface({ input: process.stdin }).on('line', line => {",
+        "  const frame = Buffer.from(line, 'base64').toString()",
+        "  const marker = frame.match(/'([a-f0-9-]{36}):'/)[1]",
+        String.raw`  const command = Buffer.from(frame.match(/FromBase64String\('([^']+)'\)/)[1], 'base64').toString()`,
+        "  if (command.includes('WAIT')) return fs.writeFileSync(dispatch, '')",
+        "  if (command.includes('ENGINE_EXIT')) {",
+        "    const state = JSON.parse(fs.readFileSync(proof, 'utf8'))",
+        "    fs.writeFileSync(proof, JSON.stringify({ ...state, processState: 'started-and-reaped' }))",
+        '    process.exit(0)',
+        '  }',
+        "  process.stdout.write('PRIVATE_STDOUT' + String.fromCharCode(0) + marker + ':' + (command.includes('NONZERO') ? 7 : 0) + ':' + process.cwd() + String.fromCharCode(0))",
+        "  process.stderr.write('PRIVATE_STDERR' + String.fromCharCode(0) + marker + String.fromCharCode(0))",
+        '})',
+        "setInterval(() => { if (fs.readFileSync(proof, 'utf8').includes('started-and-reaped')) process.exit(0) }, 10)"
+      ].join('\n')
+      let refusePreparation = false
+      let verifyOnRequest = false
+      let lockedDirectory: string | undefined
+      let latestCommandRoot = ''
+      const publishProof: Array<() => Promise<void>> = []
+      const proofTokens: string[] = []
+      backend.wrap.mockImplementation(async ({ env }: { env: NodeJS.ProcessEnv }) => {
+        if (refusePreparation)
+          throw Object.assign(new Error('PRIVATE_PREPARE_ERROR'), { code: 'EPERM' })
+        latestCommandRoot = env.TMPDIR!
+        const launch = windowsSupervisedLaunch({
+          command: 'unused',
+          cwd: fixture,
+          hostPath: join(fixture, 'unused.exe'),
+          ownershipRoot: fixture,
+          gatewayPort: 49700,
+          gatewayCredentials: { username: 'unused', password: 'unused' },
+          env
+        })
+        const { path, token } = launch.processTreeProof
+        proofTokens.push(token)
+        const proof = (processState: string): Promise<void> =>
+          writeFile(path, JSON.stringify({ version: 1, token, processState }))
+        publishProof.push(() => proof('started-and-reaped'))
+        await proof('termination-unknown')
+        return {
+          argv: [process.execPath, '-e', workload, dispatchPath, path],
+          env: { SHELL_TEST_CANARY: 'PRIVATE_ENV_VALUE' },
+          processTreeProof: launch.processTreeProof,
+          confirmProcessState: launch.confirmProcessState,
+          confirmProcessTreeTermination: launch.confirmProcessTreeTermination,
+          readWindowsTerminationEvidence: launch.readWindowsTerminationEvidence,
+          requestProcessTreeTermination: async () => {
+            const requested = launch.requestProcessTreeTermination()
+            if (verifyOnRequest) {
+              await expect.poll(() => existsSync(launch.processTreeProof.requestPath)).toBe(true)
+              await proof('started-and-reaped')
+            }
+            return requested
+          },
+          annotateStderr: (stderr: string) => stderr,
+          resetNetworkConnections: vi.fn(),
+          setExecutionActive: vi.fn(),
+          cleanup: async (
+            _reason: NotebookSandboxCleanupReason,
+            outcome: NotebookSandboxProcessOutcome
+          ) => {
+            const reaped = outcome.processesTerminated || (await outcome.confirmTermination?.())
+            if (reaped) await launch.releaseProcessTreeProof()
+            return {
+              processState: reaped ? 'started-and-reaped' : 'termination-unknown',
+              processesTerminated: Boolean(reaped),
+              networkClosed: true,
+              temporaryResourcesRemoved: Boolean(reaped)
+            }
+          }
+        }
+      })
+      const rmActual = (
+        await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+      ).rm
+      vi.mocked(rm).mockImplementation(async (path, options) => {
+        if (path === lockedDirectory)
+          throw Object.assign(new Error('PRIVATE_DELETE_ERROR'), {
+            code: 'EBUSY',
+            path: join(path, 'PRIVATE_LOCKED_ENTRY')
+          })
+        await rmActual(path, options)
+      })
+
+      const run = (
+        command: string,
+        sessionId = 'session',
+        signal?: AbortSignal,
+        timeoutMs?: number
+      ): ReturnType<NotebookRuntimeService['executeShell']> =>
+        service.executeShell({ sessionId, workspaceCwd: fixture, command, timeoutMs }, signal)
+      try {
+        const starter = await run('PRIVATE_SUCCESS')
+        expect(starter.exitCode, starter.stderr).toBe(0)
+        const nonzero = await run('PRIVATE_NONZERO')
+        expect(nonzero.exitCode).toBe(7)
+        const timeout = await run('PRIVATE_WAIT', 'session', undefined, 200)
+        expect(timeout).toMatchObject({ errorCode: 'shell-cleanup-incomplete' })
+        const blocked = []
+        for (let attempt = 0; attempt < 14; attempt++) {
+          blocked.push(await run('PRIVATE_RETRY'))
+          expect(blocked.at(-1)).toMatchObject({
+            errorCode: 'shell-cleanup-incomplete',
+            recovery: { execution: 'not-started' }
+          })
+        }
+        const separateBlock = await run('PRIVATE_RETRY', 'blocked-session')
+        expect(separateBlock).toMatchObject({
+          errorCode: 'shell-cleanup-incomplete',
+          recovery: { execution: 'not-started' }
+        })
+        await publishProof[0]!()
+        await rm(dispatchPath)
+        const independent = await run('PRIVATE_OTHER_SUCCESS', 'other')
+        expect(independent.exitCode).toBe(0)
+        lockedDirectory = latestCommandRoot
+        verifyOnRequest = true
+        const cancellation = new AbortController()
+        const cancelled = run('PRIVATE_WAIT', 'other', cancellation.signal).then(
+          () => {
+            throw new Error('Expected the cleanup failure to reject cancellation')
+          },
+          (error: unknown) => error
+        )
+        await expect.poll(() => existsSync(dispatchPath)).toBe(true)
+        cancellation.abort()
+        expect(await cancelled).toBeInstanceOf(Error)
+        lockedDirectory = undefined
+
+        refusePreparation = true
+        const failedLaunch = await run('PRIVATE_LAUNCH_FAILURE')
+        expect(failedLaunch.exitCode).toBeNull()
+        refusePreparation = false
+        const prepare = vi.spyOn(adapter, 'prepareEnvironment').mockRejectedValueOnce(
+          new ShellPreparationError({
+            stdout: '',
+            stderr: 'PRIVATE_EARLY_ERROR',
+            exitCode: null,
+            runtimeStatus: 'unavailable'
+          })
+        )
+        const failedEarly = await run('PRIVATE_EARLY_FAILURE')
+        prepare.mockRestore()
+        expect(failedEarly.runtimeStatus).toBe('unavailable')
+        const engineExit = await run('PRIVATE_ENGINE_EXIT')
+        expect(engineExit.exitCode).toBe(0)
+
+        expect(starter).not.toHaveProperty('windowsShell')
+        expect(timeout).not.toHaveProperty('windowsShell')
+        const state = await service.state({ sessionId: 'session', workspaceCwd: fixture })
+        expect(state.runs.every((entry) => !Object.hasOwn(entry, 'windowsShell'))).toBe(true)
+        await flushLogs()
+        const raw = await readFile(logPath, 'utf8')
+        const files = await exportDiagnosticFiles(
+          { configRoot, dataRoot: fixture, logPath, appVersion: 'test' },
+          { projectId: 'project', sessionId: 'session', selectedItems: ['log:main.log'] }
+        )
+        const exported = files['logs/main.log']
+        for (const log of [raw, exported]) {
+          for (const secret of [
+            'PRIVATE_SUCCESS',
+            'PRIVATE_OTHER_SUCCESS',
+            'PRIVATE_NONZERO',
+            'PRIVATE_WAIT',
+            'PRIVATE_RETRY',
+            'PRIVATE_LAUNCH_FAILURE',
+            'PRIVATE_STDOUT',
+            'PRIVATE_STDERR',
+            'PRIVATE_EARLY_FAILURE',
+            'PRIVATE_ENGINE_EXIT',
+            'PRIVATE_EARLY_ERROR',
+            'PRIVATE_PREPARE_ERROR',
+            'PRIVATE_DELETE_ERROR',
+            'PRIVATE_LOCKED_ENTRY',
+            'PRIVATE_DISPATCH_MARKER',
+            'PRIVATE_ENV_VALUE',
+            ...proofTokens,
+            fixture
+          ])
+            expect(log).not.toContain(secret)
+          type Evidence = Record<string, unknown>
+          const records: {
+            event?: string
+            msg?: string
+            diagnostics?: Evidence
+            data?: Evidence
+          }[] = log
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+          const evidenceFor = (event: string): Evidence[] =>
+            records
+              .filter((entry) => (entry.event ?? entry.msg) === event)
+              .map((entry) => entry.diagnostics ?? entry.data ?? {})
+          const executions = evidenceFor('shell execution completed')
+          const execution = (runId: string | undefined): Evidence => {
+            const entries = executions.filter((entry) => entry.executionId === runId)
+            expect(entries).toHaveLength(1)
+            return entries[0]!
+          }
+          expect(execution(starter.runId)).not.toHaveProperty('windowsShell')
+          expect(execution(independent.runId)).not.toHaveProperty('windowsShell')
+          expect(execution(nonzero.runId)).toMatchObject({
+            exitCode: 7,
+            windowsShell: {
+              phase: 'dispatched',
+              executionReference: starter.runId,
+              commandResultObserved: true
+            }
+          })
+          expect(execution(timeout.runId)).toMatchObject({
+            terminationReason: 'cleanup-incomplete',
+            windowsShell: {
+              phase: 'dispatched',
+              executionReference: starter.runId,
+              commandResultObserved: false,
+              timedOut: true
+            }
+          })
+          expect(execution(engineExit.runId)).toMatchObject({
+            exitCode: 0,
+            windowsShell: { phase: 'dispatched', commandResultObserved: false }
+          })
+          for (const attempt of blocked) {
+            expect(execution(attempt.runId).windowsShell).toEqual({
+              phase: 'previous-cleanup',
+              executionReference: starter.runId
+            })
+          }
+          expect(execution(separateBlock.runId).windowsShell).toEqual({
+            phase: 'previous-cleanup',
+            errorCategory: 'error'
+          })
+          expect(execution(failedLaunch.runId).windowsShell).toMatchObject({
+            phase: 'prepare',
+            errorCategory: 'permission'
+          })
+          expect(execution(failedEarly.runId).windowsShell).toMatchObject({ phase: 'prepare' })
+
+          const cleanups = evidenceFor('sandbox cleanup completed')
+          const timeoutCleanup = cleanups.filter(
+            (entry) => entry.executionReference === starter.runId
+          )
+          expect(timeoutCleanup.filter((entry) => entry.windowsShellTermination)).toHaveLength(1)
+          expect(timeoutCleanup[0]).toMatchObject({
+            reason: 'timeout',
+            processState: 'termination-unknown',
+            networkClosed: true,
+            temporaryResourcesRemoved: false,
+            commandTemporaryCleanupStep: 'not-attempted',
+            windowsShellTermination: {
+              launchMode: 'supervised',
+              requestWrite: 'written',
+              proof: 'pending',
+              fallback: true,
+              waitMs: expect.any(Number)
+            }
+          })
+          expect(timeoutCleanup.filter((entry) => entry.result === 'incomplete')).toHaveLength(16)
+          expect(timeoutCleanup.at(-1)).toMatchObject({ result: 'complete' })
+          const fileFailures = cleanups.filter(
+            (entry) => entry.temporaryCleanupErrorCode === 'EBUSY'
+          )
+          expect(fileFailures).toHaveLength(1)
+          expect(fileFailures[0]).toMatchObject({
+            executionReference: independent.runId,
+            reason: 'cancel',
+            processState: 'started-and-reaped',
+            networkClosed: true,
+            temporaryResourcesRemoved: false,
+            commandTemporaryCleanupStep: 'remove-command-directory',
+            windowsShellTermination: { proof: 'verified', fallback: false }
+          })
+        }
+      } finally {
+        lockedDirectory = undefined
+        verifyOnRequest = true
+        await service.shutdownAll()
+        await owner.dispose()
+        await flushLogs()
+        vi.mocked(rm).mockImplementation(rmActual)
+        runtime.mockRestore()
+        terminate.mockRestore()
+      }
+    },
+    30_000
+  )
+
   it('preflights granted roots only in Windows protected mode', async () => {
     const owner = new NotebookNetworkSandboxOwner({
       resourceRoot: '/resources',

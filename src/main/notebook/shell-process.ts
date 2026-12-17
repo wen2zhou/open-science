@@ -25,6 +25,8 @@ import {
   notebookWorkloadCacheRoot,
   prepareNotebookWorkloadCache
 } from '@aipoch/environment'
+import { diagnosticErrorFields } from '@aipoch/diagnostics/node'
+import { NotebookSandboxPendingCleanupError } from '@aipoch/notebook-network-sandbox'
 import type { ShellRuntimeBinding } from '../../shared/notebook'
 import { NOTEBOOK_SHELL_DEFAULT_TIMEOUT_MS } from '../../shared/notebook'
 import {
@@ -319,9 +321,10 @@ const terminateShellOnTimeout = async (
 class ShellPreparationError extends Error {
   constructor(
     readonly result: NotebookShellResult,
-    readonly retryCleanup?: () => Promise<boolean>
+    readonly retryCleanup?: () => Promise<boolean>,
+    cause?: unknown
   ) {
-    super(result.stderr)
+    super(result.stderr, { cause })
   }
 }
 
@@ -340,14 +343,18 @@ const prepareWindowsShellRuntime = async (
     })
     return runtime === undefined ? undefined : runtime !== null
   } catch (error) {
-    throw new ShellPreparationError({
-      stdout: '',
-      stderr: error instanceof Error ? error.message : String(error),
-      exitCode: null,
-      runtimeStatus: 'unavailable',
-      errorCode: 'shell-runtime-unavailable',
-      recovery: { execution: 'not-started', retryAfter: 'runtime-ready' }
-    })
+    throw new ShellPreparationError(
+      {
+        stdout: '',
+        stderr: error instanceof Error ? error.message : String(error),
+        exitCode: null,
+        runtimeStatus: 'unavailable',
+        errorCode: 'shell-runtime-unavailable',
+        recovery: { execution: 'not-started', retryAfter: 'runtime-ready' }
+      },
+      undefined,
+      error
+    )
   }
 }
 
@@ -578,7 +585,8 @@ const prepareShellLaunchOptions = async (
           ownedTreeReaped: false,
           recovery: { execution: 'not-started', retryAfter: 'cleanup-verified' }
         },
-        retryCleanup
+        retryCleanup,
+        error
       )
     }
     if (runtimeBinding.kind !== 'wsl2-bash') throw error
@@ -866,6 +874,9 @@ const runShellCommand = (
         stdout: '',
         stderr: error instanceof Error ? error.message : String(error),
         exitCode: error instanceof NotebookExecutionAdmissionError ? 1 : null,
+        ...(platform === 'win32' && runtimeBinding.kind === 'powershell'
+          ? { windowsShell: { phase: 'create', ...diagnosticErrorFields(error) } }
+          : {}),
         ...(options.signal?.aborted ? { cancelled: true } : {}),
         ...(error instanceof NotebookExecutionAdmissionError
           ? { kernelDispatched: false, executionStarted: false, recovery: error.recovery }
@@ -942,6 +953,8 @@ const runShellCommand = (
                 stderr: error instanceof Error ? error.message : String(error),
                 exitCode: null
               }
+              if (platform === 'win32' && runtimeBinding.kind === 'powershell')
+                result.windowsShell = { phase: 'create', ...diagnosticErrorFields(error) }
               const completed = reaped ? result : withIncompleteCleanup(result, 'may-have-run')
               if (!reaped) Object.defineProperty(completed, 'ownedTreeReaped', { value: false })
               resolve(completed)
@@ -985,7 +998,8 @@ const runShellCommand = (
       const finish = async (
         result: NotebookShellResult,
         cleanupReason: NotebookSandboxCleanupReason,
-        processOutcome: NotebookSandboxProcessOutcome
+        processOutcome: NotebookSandboxProcessOutcome,
+        termination?: { fallback: boolean; waitMs: number }
       ): Promise<void> => {
         if (settled) return
         settled = true
@@ -1030,9 +1044,16 @@ const runShellCommand = (
             }
           }
           if (nativeTreeReaped) await waitForSupervisorExit()
+          const windowsEvidence =
+            platform === 'win32' && runtimeBinding.kind === 'powershell'
+              ? sandboxed?.readWindowsTerminationEvidence?.()
+              : undefined
           const cleanupOutcome: NotebookSandboxProcessOutcome = withNotebookSandboxProcessState(
             {
               processesTerminated,
+              ...(windowsEvidence
+                ? { windowsShellTermination: { ...windowsEvidence, ...termination } }
+                : {}),
               ...(!processesTerminated && confirmNativeTermination
                 ? {
                     confirmTermination: async () => {
@@ -1114,6 +1135,14 @@ const runShellCommand = (
         result: NotebookShellResult,
         cleanupReason: 'cancel' | 'timeout'
       ): void => {
+        const startedAt =
+          platform === 'win32' && runtimeBinding.kind === 'powershell'
+            ? performance.now()
+            : undefined
+        const evidence = (fallback: boolean): { fallback: boolean; waitMs: number } | undefined =>
+          startedAt === undefined
+            ? undefined
+            : { fallback, waitMs: Math.round(performance.now() - startedAt) }
         // Let the original native supervisor terminate its own Job first. taskkill can kill that
         // supervisor before it publishes the Job-empty proof, which must remain unknown.
         const nativeTeardown = requestNativeTermination
@@ -1124,7 +1153,8 @@ const runShellCommand = (
             void finish(
               result,
               cleanupReason,
-              withNotebookSandboxProcessState({ processesTerminated: true }, 'started-and-reaped')
+              withNotebookSandboxProcessState({ processesTerminated: true }, 'started-and-reaped'),
+              evidence(false)
             )
             return
           }
@@ -1138,7 +1168,8 @@ const runShellCommand = (
                   reaped && !sandboxed?.confirmProcessTreeTermination
                     ? 'started-and-reaped'
                     : 'termination-unknown'
-                )
+                ),
+                evidence(true)
               )
             }
           )
@@ -1240,12 +1271,19 @@ const runShellCommand = (
         if (settled || timedOut || cancelled || exited || failed) return
         failed = true
         timeoutTimer.cancel()
+        const startedAt =
+          platform === 'win32' && runtimeBinding.kind === 'powershell' && child.pid !== undefined
+            ? performance.now()
+            : undefined
         void terminateShellOnTimeout(child, platform, options.terminateTree).then(({ reaped }) => {
           void finish(
             {
               stdout,
               stderr: stderr || error.message,
               exitCode: null,
+              ...(platform === 'win32' && runtimeBinding.kind === 'powershell'
+                ? { windowsShell: { phase: 'create', ...diagnosticErrorFields(error) } }
+                : {}),
               ...(truncated ? { truncated: true } : {})
             },
             'spawn-failed',
@@ -1256,7 +1294,10 @@ const runShellCommand = (
                 : reaped
                   ? 'started-and-reaped'
                   : 'termination-unknown'
-            )
+            ),
+            startedAt === undefined
+              ? undefined
+              : { fallback: true, waitMs: Math.round(performance.now() - startedAt) }
           )
         })
       }
@@ -1585,7 +1626,20 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
           } catch (error) {
             if (!(error instanceof ShellPreparationError)) throw error
             return {
-              completion: Promise.resolve(error.result),
+              completion: Promise.resolve(
+                this.platform === 'win32' && cell.runtimeBinding?.kind === 'powershell'
+                  ? {
+                      ...error.result,
+                      windowsShell: {
+                        phase:
+                          error.cause instanceof NotebookSandboxPendingCleanupError
+                            ? 'previous-cleanup'
+                            : 'prepare',
+                        ...diagnosticErrorFields(error.cause ?? error)
+                      }
+                    }
+                  : error.result
+              ),
               retryCleanup: async () => ({ complete: (await error.retryCleanup?.()) === true }),
               beginExecution: () => () => undefined
             }
@@ -1646,7 +1700,8 @@ class NotebookShellProcessAdapter implements NotebookShellProcess {
           if (mutation) throw new Error(`MANAGED_RUNTIME_MUTATION_BLOCKED: ${mutation.message}`)
         },
         Boolean(this.processSandbox),
-        this.configRoot
+        this.configRoot,
+        this.platform === 'win32' && request.runtimeBinding?.kind === 'powershell'
       )
       this.sessions.set(key, session)
     }

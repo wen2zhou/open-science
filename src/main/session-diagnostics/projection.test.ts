@@ -118,6 +118,108 @@ describe('diagnostic log projection', () => {
     }
   )
 
+  it('exports Windows Shell evidence only for its own events and validates each field', () => {
+    const shell = {
+      scope: 'notebook:runtime',
+      msg: 'shell execution completed',
+      data: {
+        runtime: 'powershell',
+        windowsShell: {
+          phase: 'dispatched',
+          executionReference: 'notebook-run-123-4',
+          timedOut: false,
+          errorCategory: 'permission',
+          stdout: 'PRIVATE_STDOUT',
+          token: 'PRIVATE_TOKEN',
+          pid: 891
+        }
+      }
+    }
+    expect(projectDiagnosticLog(shell).diagnostics).toMatchObject({
+      windowsShell: {
+        phase: 'dispatched',
+        executionReference: 'notebook-run-123-4',
+        timedOut: false,
+        errorCategory: 'permission'
+      }
+    })
+    expect(projectDiagnosticLog(shell).diagnostics).not.toMatchObject({
+      windowsShell: { pid: 891 }
+    })
+    expect(
+      projectDiagnosticLog({ ...shell, msg: 'sandbox cleanup completed' }).diagnostics
+    ).not.toHaveProperty('windowsShell')
+    expect(
+      projectDiagnosticLog({ ...shell, scope: 'notebook:other' }).diagnostics ?? {}
+    ).not.toHaveProperty('windowsShell')
+    expect(
+      projectDiagnosticLog({
+        ...shell,
+        data: {
+          ...shell.data,
+          windowsShell: {
+            phase: '/private/phase',
+            executionReference: 'PRIVATE_TOKEN',
+            timedOut: 'false',
+            errorCategory: 'PRIVATE_CODE'
+          }
+        }
+      }).diagnostics
+    ).not.toHaveProperty('windowsShell')
+
+    const cleanup = {
+      scope: 'notebook:network-sandbox',
+      msg: 'sandbox cleanup completed',
+      data: {
+        platform: 'win32',
+        runtime: 'bash',
+        target: 'native',
+        commandTemporaryCleanupStep: 'remove-receipt',
+        windowsShellTermination: {
+          launchMode: 'appcontainer',
+          requestWrite: 'written',
+          proof: 'verified',
+          fallback: false,
+          waitMs: 0,
+          requestPath: '/private/request',
+          token: 'PRIVATE_PROOF'
+        }
+      }
+    }
+    const projected = projectDiagnosticLog(cleanup).diagnostics
+    expect(projected).toMatchObject({ commandTemporaryCleanupStep: 'remove-receipt' })
+    expect(projected).toHaveProperty('windowsShellTermination', {
+      launchMode: 'appcontainer',
+      requestWrite: 'written',
+      proof: 'verified',
+      fallback: false,
+      waitMs: 0
+    })
+    for (const changes of [{ msg: 'sandbox process prepared' }, { scope: 'notebook:runtime' }]) {
+      const wrongEvent = projectDiagnosticLog({ ...cleanup, ...changes }).diagnostics
+      expect(wrongEvent ?? {}).not.toHaveProperty('windowsShellTermination')
+      expect(wrongEvent ?? {}).not.toHaveProperty('commandTemporaryCleanupStep')
+    }
+    for (const waitMs of [-1, Infinity, NaN, '0']) {
+      const poisoned = projectDiagnosticLog({
+        ...cleanup,
+        data: {
+          ...cleanup.data,
+          commandTemporaryCleanupStep: '/private/receipt',
+          windowsShellTermination: {
+            launchMode: 'PRIVATE_MODE',
+            requestWrite: '/private/request',
+            proof: 'PRIVATE_PROOF',
+            fallback: 1,
+            waitMs
+          }
+        }
+      }).diagnostics
+      expect(poisoned).not.toHaveProperty('windowsShellTermination')
+      expect(poisoned).not.toHaveProperty('commandTemporaryCleanupStep')
+    }
+  })
+
   it('keeps absent, invalid and unrelated Notebook lifecycle evidence out of the export', () => {
     expect(projectDiagnosticLog({ scope: 'notebook:runtime', data: {} })).toEqual({
       scope: 'notebook:runtime'

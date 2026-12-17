@@ -138,6 +138,7 @@ export type NotebookSandboxedProcess = Readonly<{
   // Only launchers backed by a kill-on-close Job Object may provide this proof check.
   confirmProcessTreeTermination?: () => Promise<boolean>
   requestProcessTreeTermination?: () => Promise<boolean>
+  readWindowsTerminationEvidence?: () => import('../runtime/src/platform/windows-appcontainer.js').WindowsTerminationEvidence
   confirmProcessState?: () => Promise<NotebookSandboxProcessState>
   beginSpawn?: () => Readonly<{ started: () => void; notStarted: () => void }>
   annotateStderr: (stderr: string, stdout?: string) => string

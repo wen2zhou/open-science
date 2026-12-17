@@ -307,6 +307,7 @@ const wrap = async (
   }>
   confirmProcessTreeTermination?: () => Promise<boolean>
   requestProcessTreeTermination?: () => Promise<boolean>
+  readWindowsTerminationEvidence?: () => import('./platform/windows-appcontainer.js').WindowsTerminationEvidence
   confirmProcessState?: () => Promise<SandboxProcessState>
   beginSpawn?: () => Readonly<{ started: () => void; notStarted: () => void }>
   memoryProbe?: import('./platform/wsl2-isolation.js').Wsl2Launch['memoryProbe']

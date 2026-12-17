@@ -541,12 +541,21 @@ describe('Windows AppContainer launch', () => {
     try {
       // A failed write must leave both delivery and the grace period available.
       await expect(launch.requestProcessTreeTermination()).resolves.toBe(false)
+      expect(launch.readWindowsTerminationEvidence()).toEqual({
+        launchMode: 'supervised',
+        requestWrite: 'failed',
+        proof: 'missing'
+      })
       expect(performance.now()).toBe(0)
       mkdirSync(ownershipRoot)
       const first = launch.requestProcessTreeTermination()
       expect(launch.requestProcessTreeTermination()).toBe(first)
       await expect(first).resolves.toBe(false)
       expect(readFileSync(requestPath, 'utf8')).toBe(token)
+      expect(launch.readWindowsTerminationEvidence()).toMatchObject({
+        requestWrite: 'written',
+        proof: 'missing'
+      })
       expect(performance.now()).toBe(7000)
 
       // A repeated request only checks the original proof for the ordinary two seconds.
@@ -638,11 +647,15 @@ describe('Windows AppContainer launch', () => {
         try {
           writeFileSync(spec.terminationProofPath, invalidContents[invalidProof])
           await expect(launch.confirmProcessState()).resolves.toBe('termination-unknown')
+          expect(launch.readWindowsTerminationEvidence().proof).toBe(
+            invalidProof === 'preparation pending' ? 'pending' : 'invalid'
+          )
           await expect(launch.confirmProcessTreeTermination()).resolves.toBe(false)
           expect(existsSync(spec.terminationProofPath)).toBe(true)
 
           writeFileSync(spec.terminationProofPath, JSON.stringify(proof))
           await expect(launch.confirmProcessState()).resolves.toBe(terminalState)
+          expect(launch.readWindowsTerminationEvidence().proof).toBe('verified')
           await launch.releaseProcessTreeProof()
           expect(existsSync(spec.terminationProofPath)).toBe(false)
           await expect(launch.confirmProcessTreeTermination()).resolves.toBe(true)

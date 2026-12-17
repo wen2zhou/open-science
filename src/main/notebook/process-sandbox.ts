@@ -43,6 +43,9 @@ export type NotebookSandboxProcessOutcome = Readonly<{
   processState?: NotebookSandboxProcessState
   /** Retained by the command owner; rechecks the same owned tree, never a replacement PID. */
   confirmTermination?: () => Promise<boolean>
+  windowsShellTermination?: ReturnType<
+    NonNullable<NotebookSandboxedSpawn['readWindowsTerminationEvidence']>
+  > & { fallback?: boolean; waitMs?: number }
 }>
 
 /** Attach lifecycle evidence while retaining the legacy termination projection. */
@@ -105,6 +108,7 @@ export type NotebookSandboxedSpawn = Readonly<{
   // Validates launch-bound evidence that no workload remains: never started or Job Object empty.
   confirmProcessTreeTermination?: () => Promise<boolean>
   requestProcessTreeTermination?: () => Promise<boolean>
+  readWindowsTerminationEvidence?: import('@aipoch/notebook-network-sandbox').NotebookSandboxedProcess['readWindowsTerminationEvidence']
   confirmProcessState?: () => Promise<NotebookSandboxProcessState>
   beginSpawn?: () => Readonly<{ started: () => void; notStarted: () => void }>
   beginExecution?: (request?: {

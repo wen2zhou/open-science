@@ -3,6 +3,14 @@ import type { NotebookStopFailure } from '../../shared/notebook-execution-error'
 import type { GrantedLocalRoot } from '../../shared/local-fs'
 import type { NotebookRunStatus, ShellRuntimeBinding } from '../../shared/notebook'
 
+export type WindowsShellDiagnostic = {
+  phase: 'admission' | 'previous-cleanup' | 'prepare' | 'create' | 'before-dispatch' | 'dispatched'
+  errorCategory?: string
+  executionReference?: string
+  commandResultObserved?: boolean
+  timedOut?: true
+}
+
 export type NotebookShellResult = {
   runId?: string
   kernelDispatched?: boolean
@@ -18,6 +26,7 @@ export type NotebookShellResult = {
   cancelled?: boolean
   // Private evidence from the command deadline and process owner.
   timedOut?: true
+  windowsShell?: WindowsShellDiagnostic
   ownedTreeReaped?: boolean
   stopFailure?: NotebookStopFailure
   stopIdentity?: object

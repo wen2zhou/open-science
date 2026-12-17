@@ -86,7 +86,18 @@ it('preserves Notebook cleanup and Shell termination evidence in the diagnostic 
   sandbox.info('sandbox cleanup completed', {
     executionReference: 'shell-run-1',
     phase: 'sandbox-cleanup',
+    platform: 'win32',
+    runtime: 'bash',
+    target: 'native',
     result: 'incomplete',
+    commandTemporaryCleanupStep: '/PRIVATE_CLEANUP_PATH',
+    windowsShellTermination: {
+      launchMode: 'PRIVATE_LAUNCH_MODE',
+      requestWrite: 'PRIVATE_WRITE_RESULT',
+      proof: 'PRIVATE_PROOF',
+      fallback: 'PRIVATE_FALLBACK',
+      waitMs: -2
+    },
     processState: 'started-and-reaped',
     processesTerminated: true,
     networkClosed: true,
@@ -104,7 +115,14 @@ it('preserves Notebook cleanup and Shell termination evidence in the diagnostic 
     terminationReason: 'cleanup-incomplete',
     cleanupState: 'incomplete',
     exitCode: null,
-    stdout: 'PRIVATE_STDOUT'
+    stdout: 'PRIVATE_STDOUT',
+    windowsShell: {
+      phase: 'before-dispatch',
+      executionReference: '/PRIVATE_EXECUTION_REFERENCE',
+      errorCategory: 'PRIVATE_ERROR_CATEGORY',
+      timedOut: false,
+      token: 'PRIVATE_SHELL_TOKEN'
+    }
   })
   await flushLogs()
   const before = await readFile(join(logDir, 'main.log'), 'utf8')
@@ -158,8 +176,10 @@ it('preserves Notebook cleanup and Shell termination evidence in the diagnostic 
       }
     }
   ])
-  for (const secret of ['PRIVATE_COMMAND', 'PRIVATE_ENV', 'PRIVATE_STDOUT'])
-    expect(exported).not.toContain(secret)
+  expect(records[1].diagnostics).not.toHaveProperty('commandTemporaryCleanupStep')
+  expect(records[1].diagnostics).not.toHaveProperty('windowsShellTermination')
+  expect(records[2].diagnostics.windowsShell).toEqual({ phase: 'before-dispatch', timedOut: false })
+  expect(exported).not.toContain('PRIVATE_')
   expect(await readFile(join(logDir, 'main.log'), 'utf8')).toBe(before)
 })
 

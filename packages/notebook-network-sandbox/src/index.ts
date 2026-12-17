@@ -52,6 +52,12 @@ class NotebookSandboxPreparationCleanupError extends Error {
   }
 }
 
+class NotebookSandboxPendingCleanupError extends Error {
+  constructor() {
+    super('SHELL_CLEANUP_INCOMPLETE: Previous shell cleanup could not be reconciled.')
+  }
+}
+
 type ActiveCommand = {
   target: NotebookSandboxTarget
   windowsProcessKind?: NotebookSandboxCommand['windowsProcessKind']
@@ -313,6 +319,9 @@ class NotebookNetworkSandbox {
         : {}),
       ...(wrapped.requestProcessTreeTermination
         ? { requestProcessTreeTermination: wrapped.requestProcessTreeTermination }
+        : {}),
+      ...(wrapped.readWindowsTerminationEvidence
+        ? { readWindowsTerminationEvidence: wrapped.readWindowsTerminationEvidence }
         : {}),
       ...(wrapped.confirmProcessState ? { confirmProcessState: wrapped.confirmProcessState } : {}),
       ...(wrapped.beginSpawn
@@ -600,7 +609,7 @@ class NotebookNetworkSandbox {
         (result) => !cleanupComplete(result) && result.admission !== 'independent-command-allowed'
       )
     ) {
-      throw new Error('SHELL_CLEANUP_INCOMPLETE: Previous shell cleanup could not be reconciled.')
+      throw new NotebookSandboxPendingCleanupError()
     }
   }
 
@@ -611,7 +620,11 @@ class NotebookNetworkSandbox {
   }
 }
 
-export { NotebookNetworkSandbox, NotebookSandboxPreparationError }
+export {
+  NotebookNetworkSandbox,
+  NotebookSandboxPendingCleanupError,
+  NotebookSandboxPreparationError
+}
 export { probeLinuxIsolation } from '../runtime/src/platform/linux-isolation.js'
 export { mapWsl2Path, wslUncDistro } from '../runtime/src/platform/wsl2-isolation.js'
 // Shared transport accepts an already validated numeric destination, preserving DNS pinning.

@@ -659,6 +659,97 @@ export function projectDiagnosticLog(
     // No ordinary exit is different from a zero exit or an older log with no exit evidence.
     if (data.exitCode === null) diagnostic.exitCode = null
   }
+  if (
+    source.scope === 'notebook:runtime' &&
+    source.msg === 'shell execution completed' &&
+    data.runtime === 'powershell'
+  ) {
+    const shell = object(data.windowsShell)
+    const evidence: ObjectValue = {}
+    if (
+      [
+        'admission',
+        'previous-cleanup',
+        'prepare',
+        'create',
+        'before-dispatch',
+        'dispatched'
+      ].includes(shell.phase as string)
+    ) {
+      evidence.phase = shell.phase
+    }
+    if (
+      typeof shell.executionReference === 'string' &&
+      /^notebook-run-\d{1,16}-\d{1,16}$/.test(shell.executionReference)
+    )
+      evidence.executionReference = shell.executionReference
+    if (
+      [
+        'null',
+        'undefined',
+        'boolean',
+        'number',
+        'bigint',
+        'string',
+        'symbol',
+        'object',
+        'request',
+        'not-found',
+        'permission',
+        'timeout',
+        'network',
+        'system',
+        'aborted',
+        'aggregate',
+        'error',
+        'range',
+        'reference',
+        'syntax',
+        'type',
+        'uri',
+        'unknown'
+      ].includes(shell.errorCategory as string)
+    )
+      evidence.errorCategory = shell.errorCategory
+    if (typeof shell.commandResultObserved === 'boolean')
+      evidence.commandResultObserved = shell.commandResultObserved
+    if (typeof shell.timedOut === 'boolean') evidence.timedOut = shell.timedOut
+    if (Object.keys(evidence).length) diagnostic.windowsShell = evidence
+  }
+  if (
+    source.scope === 'notebook:network-sandbox' &&
+    source.msg === 'sandbox cleanup completed' &&
+    data.platform === 'win32' &&
+    data.runtime === 'bash' &&
+    data.target === 'native'
+  ) {
+    if (
+      [
+        'not-attempted',
+        'validate-before-directory',
+        'remove-command-directory',
+        'validate-before-receipt',
+        'remove-receipt'
+      ].includes(data.commandTemporaryCleanupStep as string)
+    )
+      diagnostic.commandTemporaryCleanupStep = data.commandTemporaryCleanupStep
+    const termination = object(data.windowsShellTermination)
+    const evidence: ObjectValue = {}
+    if (['appcontainer', 'supervised'].includes(termination.launchMode as string))
+      evidence.launchMode = termination.launchMode
+    if (['written', 'failed'].includes(termination.requestWrite as string))
+      evidence.requestWrite = termination.requestWrite
+    if (
+      ['pending', 'missing', 'unreadable', 'invalid', 'verified'].includes(
+        termination.proof as string
+      )
+    )
+      evidence.proof = termination.proof
+    if (typeof termination.fallback === 'boolean') evidence.fallback = termination.fallback
+    if (Number.isSafeInteger(termination.waitMs) && Number(termination.waitMs) >= 0)
+      evidence.waitMs = termination.waitMs
+    if (Object.keys(evidence).length) diagnostic.windowsShellTermination = evidence
+  }
   const isDesktopRecoveryFailure =
     source.scope === 'desktop-runtime-recovery' && source.msg === 'desktop runtime recovery failed'
   if (
